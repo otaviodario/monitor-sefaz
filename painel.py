@@ -1,19 +1,28 @@
 """Painel flutuante do Monitor SEFAZ.
 
 Abre ao clicar no ícone da bandeja e segue o tema e a cor de destaque do
-Windows. Não faz consultas: só mostra os dados que recebe e grava as
-alterações feitas pelo usuário.
+Windows. Não faz consultas à SEFAZ: só mostra os dados que recebe e grava
+as alterações feitas pelo usuário. A única consulta de rede feita aqui é a
+verificação de versão no GitHub, em thread separada.
 """
 import ctypes
+import json
+import os
+import subprocess
+import threading
 import time
 import tkinter as tk
+import urllib.request
 import winreg
+from tkinter import messagebox
 
 import inicializacao
 import sefaz
 
 LARGURA = 372
 COLUNAS = 7
+LIMITE_VISIVEL_MONITORADOS = 4
+ALTURA_LINHA_MONITORADO_PADRAO = 30
 INTERVALOS = [1, 2, 5, 10, 15, 30]
 FONTE = "Segoe UI"
 FONTE_SIMBOLO = "Segoe UI Symbol"
@@ -22,6 +31,12 @@ PAUSA_REABRIR_S = 0.5    # evita reabrir o painel no mesmo clique que o fechou
 ATRASO_DICA_MS = 350     # tempo com o mouse parado até o balão aparecer
 ATRASO_SAIDA_DICA_MS = 150
 
+REPO_RAW = "https://raw.githubusercontent.com/Dario-Dev-Labs/monitor-sefaz/main"
+URL_VERSAO = f"{REPO_RAW}/versao.json"
+URL_INSTALADOR = f"{REPO_RAW}/install.ps1"
+URL_DESINSTALAR = f"{REPO_RAW}/desinstalar.ps1"
+ARQUIVO_VERSAO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "versao.json")
+
 REGIOES = [
     ("Norte", ["AC", "AM", "AP", "PA", "RO", "RR", "TO"]),
     ("Nordeste", ["AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"]),
@@ -29,6 +44,8 @@ REGIOES = [
     ("Sudeste", ["ES", "MG", "RJ", "SP"]),
     ("Sul", ["PR", "RS", "SC"]),
 ]
+UFS_POR_REGIAO = dict(REGIOES)
+TODAS_UFS = [uf for _, ufs in REGIOES for uf in ufs]
 
 CORES_STATUS = {
     "verde": "#3FA34D",
@@ -98,6 +115,27 @@ def paleta():
     return base
 
 
+# ---------- versão ----------
+
+def versao_local():
+    try:
+        with open(ARQUIVO_VERSAO, encoding="utf-8") as f:
+            return json.load(f)["versao"]
+    except (OSError, ValueError, KeyError):
+        return "0.0.0"
+
+
+def _tupla_versao(texto):
+    return tuple(int(parte) for parte in texto.split("."))
+
+
+def tem_versao_nova(remota, local):
+    try:
+        return _tupla_versao(remota) > _tupla_versao(local)
+    except ValueError:
+        return False
+
+
 # ---------- posicionamento ----------
 
 class _Rect(ctypes.Structure):
@@ -127,7 +165,7 @@ def _com_filhos(widget):
 
 class Painel:
     def __init__(self, root, acoes):
-        """acoes = {'atualizar': callable(), 'salvar': callable(dict) -> dict}"""
+        """acoes = {'atualizar', 'salvar', 'sair'}"""
         self.acoes = acoes
         self.cfg = None
         self.resultado = None
@@ -136,11 +174,17 @@ class Painel:
         self.renderizando = False
         self.ocultado_em = 0.0
         self.p = paleta()
+        self._tela_montada = None
+        self._paleta_montada = None
+        self._widgets_principal = {}
 
         self._dica = None
         self._uf_dica = None
         self._job_mostrar = None
         self._job_esconder = None
+
+        self._busca = None            # None | "buscando" | dict com o resultado
+        self._resultado_busca = None  # preenchido pela thread de consulta
 
         self.janela = tk.Toplevel(root)
         self.janela.withdraw()
@@ -166,6 +210,7 @@ class Painel:
         self.tela = "principal"
         self.visivel = True
         self._renderizar()
+        self._posicionar()
         self.janela.deiconify()
         self.janela.lift()
         self._cantos_arredondados()
@@ -201,12 +246,13 @@ class Painel:
         altura = self.janela.winfo_reqheight()
         area = area_de_trabalho()
         if area:
-            _, _, direita, base = area
+            _, topo, direita, base = area
         else:
+            topo = 0
             direita = self.janela.winfo_screenwidth()
             base = self.janela.winfo_screenheight() - 48
         x = direita - LARGURA - 12
-        y = base - altura - 12
+        y = max(topo + 8, base - altura - 12)
         self.janela.geometry(f"{LARGURA}x{altura}+{x}+{y}")
 
     def _ao_perder_foco(self, evento=None):
@@ -225,19 +271,32 @@ class Painel:
 
     def _renderizar(self):
         self._cancelar_dica()
+        nova_paleta = paleta()
+        if (
+            self._tela_montada == self.tela
+            and self.tela == "principal"
+            and self._paleta_montada == nova_paleta
+        ):
+            self.p = nova_paleta
+            self._atualizar_tela_principal()
+            return
+
         self.renderizando = True
         try:
-            self.p = paleta()
+            self.p = nova_paleta
             self.janela.configure(bg=self.p["fundo"])
             self.quadro.configure(bg=self.p["fundo"],
                                   highlightbackground=self.p["borda"],
                                   highlightcolor=self.p["borda"])
             for widget in self.quadro.winfo_children():
                 widget.destroy()
+            self._widgets_principal = {}
             if self.tela == "config":
                 self._montar_config()
             else:
                 self._montar_principal()
+            self._tela_montada = self.tela
+            self._paleta_montada = dict(self.p)
         finally:
             self.renderizando = False
         self._posicionar()
@@ -246,7 +305,7 @@ class Painel:
 
     # ----- balão de detalhes ao passar o mouse -----
 
-    def _vincular_dica(self, widget, uf):
+    def _vincular_dica(self, widget, uf=None):
         """Liga o balão de detalhes ao widget e a todos os filhos dele."""
         for w in _com_filhos(widget):
             w.bind("<Enter>", lambda e, ref=widget, u=uf: self._entrar_dica(ref, u), add="+")
@@ -263,12 +322,13 @@ class Painel:
             setattr(self, atributo, None)
 
     def _entrar_dica(self, ref, uf):
+        uf_resolvido = uf if uf is not None else self.cfg["estado_principal"]
         self._cancelar_job("esconder")
-        if self._dica is not None and self._uf_dica == uf:
+        if self._dica is not None and self._uf_dica == uf_resolvido:
             return
         self._cancelar_job("mostrar")
         self._job_mostrar = self.janela.after(
-            ATRASO_DICA_MS, lambda: self._mostrar_dica(ref, uf))
+            ATRASO_DICA_MS, lambda: self._mostrar_dica(ref, uf_resolvido))
 
     def _sair_dica(self):
         self._cancelar_job("mostrar")
@@ -400,55 +460,100 @@ class Painel:
     # ----- tela principal -----
 
     def _montar_principal(self):
+        p = self.p
         self._cabecalho(
             "Monitor SEFAZ",
             direita=[("↻", self.acoes["atualizar"]), ("⚙", self._ir_config), ("✕", self.ocultar)],
         )
         self._cartao_principal()
-        self._secao("ESTADOS", "toque para monitorar")
+
+        linha_estados = tk.Frame(self.quadro, bg=p["fundo"])
+        linha_estados.pack(fill="x", padx=16, pady=(12, 4))
+        self._texto(linha_estados, "ESTADOS", (FONTE, 8, "bold"), p["secundario"]).pack(
+            side="left")
+        self._texto(linha_estados, "·  toque para monitorar", (FONTE, 8), p["secundario"]).pack(
+            side="left", padx=(6, 0))
+        btn_todos = tk.Button(
+            linha_estados, text="Todos", command=self._alternar_todos,
+            font=(FONTE, 8, "bold"), bg=p["chip"], fg=p["secundario"],
+            activebackground=p["chip"], activeforeground=p["secundario"],
+            relief="flat", bd=0, highlightthickness=0, padx=8, pady=2, cursor="hand2",
+        )
+        btn_todos.pack(side="right")
+        self._widgets_principal["btn_todos"] = btn_todos
+
         self._grade_regioes()
         self._secao("MONITORADOS", "★ = principal")
         self._lista_monitorados()
         self._rodape()
+        self._atualizar_tela_principal()
 
     def _cartao_principal(self):
         p = self.p
-        uf = self.cfg["estado_principal"]
-        info = self._info(uf)
         cartao = self._caixa()
 
         self._texto(cartao, "PRINCIPAL", (FONTE, 8, "bold"), p["secundario"]).pack(
-            anchor="w", padx=16, pady=(14, 0))
-        self._texto(cartao, f"{uf}  ·  {sefaz.ESTADOS[uf]}", (FONTE, 15, "bold")).pack(
-            anchor="w", padx=16, pady=(2, 0))
+            anchor="w", padx=16, pady=(12, 0))
+        lbl_uf = self._texto(cartao, "", (FONTE, 15, "bold"))
+        lbl_uf.pack(anchor="w", padx=16, pady=(2, 0))
 
         linha = tk.Frame(cartao, bg=p["cartao"])
-        linha.pack(anchor="w", padx=16, pady=(8, 0))
-        tk.Label(linha, text="●", font=(FONTE_SIMBOLO, 10), bg=p["cartao"],
-                 fg=CORES_STATUS[info["status"]]).pack(side="left")
-        self._texto(linha, info["rotulo"], (FONTE, 10, "bold")).pack(side="left", padx=(6, 0))
+        linha.pack(anchor="w", padx=16, pady=(6, 0))
+        lbl_ponto = tk.Label(linha, text="●", font=(FONTE_SIMBOLO, 10), bg=p["cartao"])
+        lbl_ponto.pack(side="left")
+        lbl_rotulo = self._texto(linha, "", (FONTE, 10, "bold"))
+        lbl_rotulo.pack(side="left", padx=(6, 0))
 
-        self._texto(cartao, info["resumo"], (FONTE, 9), p["secundario"],
-                    wraplength=LARGURA - 60, justify="left").pack(
-            anchor="w", padx=16, pady=(4, 14))
+        lbl_resumo = self._texto(
+            cartao, "", (FONTE, 9), p["secundario"],
+            wraplength=LARGURA - 60, justify="left", height=2, anchor="nw",
+        )
+        lbl_resumo.pack(anchor="w", padx=16, pady=(4, 10))
 
-        self._vincular_dica(cartao, uf)
+        self._widgets_principal["lbl_principal_uf"] = lbl_uf
+        self._widgets_principal["lbl_principal_ponto"] = lbl_ponto
+        self._widgets_principal["lbl_principal_rotulo"] = lbl_rotulo
+        self._widgets_principal["lbl_principal_resumo"] = lbl_resumo
+
+        self._vincular_dica(cartao)
 
     def _grade_regioes(self):
         p = self.p
         corpo = self._caixa()
+        btns_regiao = {}
+        chips_uf = {}
         for nome, ufs in REGIOES:
-            self._texto(corpo, nome.upper(), (FONTE, 7, "bold"), p["secundario"]).pack(
-                anchor="w", padx=12, pady=(8, 2))
+            cab_regiao = tk.Frame(corpo, bg=p["cartao"])
+            cab_regiao.pack(fill="x", padx=12, pady=(8, 2))
+            lbl_regiao = self._texto(
+                cab_regiao, nome.upper(), (FONTE, 7, "bold"), p["secundario"],
+                cursor="hand2",
+            )
+            lbl_regiao.pack(side="left")
+            lbl_regiao.bind("<Button-1>", lambda e, n=nome: self._alternar_regiao(n))
+            btn_regiao = tk.Button(
+                cab_regiao, text="Todos",
+                command=lambda n=nome: self._alternar_regiao(n),
+                font=(FONTE, 7, "bold"), bg=p["chip"], fg=p["secundario"],
+                activebackground=p["chip"], activeforeground=p["secundario"],
+                relief="flat", bd=0, highlightthickness=0, padx=6, pady=1, cursor="hand2",
+            )
+            btn_regiao.pack(side="right")
+            btns_regiao[nome] = btn_regiao
+
             grade = tk.Frame(corpo, bg=p["cartao"])
             grade.pack(fill="x", padx=8)
             for coluna in range(COLUNAS):
                 grade.grid_columnconfigure(coluna, weight=1, uniform="chips")
             for indice, uf in enumerate(ufs):
-                self._chip(grade, uf).grid(
+                chip = self._chip(grade, uf)
+                chip.grid(
                     row=indice // COLUNAS, column=indice % COLUNAS,
                     sticky="ew", padx=3, pady=3)
+                chips_uf[uf] = chip
         tk.Frame(corpo, bg=p["cartao"], height=6).pack()
+        self._widgets_principal["btns_regiao"] = btns_regiao
+        self._widgets_principal["chips_uf"] = chips_uf
 
     def _chip(self, pai, uf):
         p = self.p
@@ -466,65 +571,255 @@ class Painel:
     def _lista_monitorados(self):
         p = self.p
         caixa = self._caixa()
-        principal = self.cfg["estado_principal"]
-        ordem = [principal] + [u for u in self.cfg["acompanhados"] if u != principal]
+        altura_inicial = ALTURA_LINHA_MONITORADO_PADRAO * LIMITE_VISIVEL_MONITORADOS + 4
+        corpo_lista = tk.Frame(caixa, bg=p["cartao"], height=altura_inicial)
+        corpo_lista.pack(fill="x", padx=4, pady=4)
+        corpo_lista.pack_propagate(False)
+
+        canvas = tk.Canvas(corpo_lista, bg=p["cartao"], highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(corpo_lista, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+
+        frame_lista = tk.Frame(canvas, bg=p["cartao"])
+        janela_lista_id = canvas.create_window((0, 0), window=frame_lista, anchor="nw")
+
+        frame_lista.bind(
+            "<Configure>",
+            lambda e, c=canvas: c.configure(scrollregion=c.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda e, c=canvas, wid=janela_lista_id: c.itemconfigure(wid, width=e.width),
+        )
+        canvas.bind("<MouseWheel>", self._rolar_monitorados)
+        frame_lista.bind("<MouseWheel>", self._rolar_monitorados)
+
+        self._widgets_principal["corpo_monitorados"] = corpo_lista
+        self._widgets_principal["canvas_monitorados"] = canvas
+        self._widgets_principal["scrollbar_monitorados"] = scrollbar
+        self._widgets_principal["frame_lista_monitorados"] = frame_lista
+        self._widgets_principal["linhas_monitorados"] = {}
+        self._widgets_principal["ordem_monitorados"] = None
+        self._widgets_principal["altura_lista_fixada"] = False
+
+    def _criar_linha_monitorado(self, frame_lista, uf):
+        p = self.p
+        linha = tk.Frame(frame_lista, bg=p["cartao"])
+        btn_estrela = self._botao_icone(
+            linha, "☆", lambda u=uf: self._definir_principal(u),
+        )
+        btn_estrela.pack(side="left")
+        lbl_uf = self._texto(linha, uf, (FONTE, 10, "bold"))
+        lbl_uf.pack(side="left", padx=(4, 0))
+        lbl_rotulo = self._texto(linha, "", (FONTE, 9), p["secundario"])
+        lbl_rotulo.pack(side="left", padx=8)
+
+        lbl_ponto = tk.Label(linha, text="●", font=(FONTE_SIMBOLO, 10), bg=p["cartao"])
+        lbl_ponto.pack(side="right")
+        lbl_hora = self._texto(linha, "", (FONTE, 9), p["secundario"])
+        lbl_hora.pack(side="right", padx=(0, 6))
+        lbl_contagem = self._texto(linha, "", (FONTE, 9, "bold"))
+        lbl_contagem.pack(side="right", padx=(0, 6))
+
+        self._vincular_dica(linha, uf)
+        for widget in _com_filhos(linha):
+            widget.bind("<MouseWheel>", self._rolar_monitorados, add="+")
+
+        return {
+            "frame": linha,
+            "btn_estrela": btn_estrela,
+            "lbl_uf": lbl_uf,
+            "lbl_rotulo": lbl_rotulo,
+            "lbl_ponto": lbl_ponto,
+            "lbl_hora": lbl_hora,
+            "lbl_contagem": lbl_contagem,
+        }
+
+    def _rolar_monitorados(self, evento):
+        canvas = self._widgets_principal.get("canvas_monitorados")
+        if not canvas:
+            return
+        if len(self.cfg["acompanhados"]) <= LIMITE_VISIVEL_MONITORADOS:
+            return
+        self._cancelar_dica()
+        canvas.yview_scroll(int(-1 * (evento.delta / 120)), "units")
+
+    def _atualizar_lista_monitorados(self):
+        p = self.p
+        uf_principal = self.cfg["estado_principal"]
+        ordem = [uf_principal] + sorted(
+            u for u in self.cfg["acompanhados"] if u != uf_principal
+        )
+
+        frame_lista = self._widgets_principal["frame_lista_monitorados"]
+        canvas = self._widgets_principal["canvas_monitorados"]
+        scrollbar = self._widgets_principal["scrollbar_monitorados"]
+        linhas = self._widgets_principal["linhas_monitorados"]
+        ordem_anterior = self._widgets_principal.get("ordem_monitorados")
+
+        if ordem != ordem_anterior:
+            for dados_linha in linhas.values():
+                dados_linha["frame"].pack_forget()
+            for uf in ordem:
+                if uf not in linhas:
+                    linhas[uf] = self._criar_linha_monitorado(frame_lista, uf)
+                linhas[uf]["frame"].pack(fill="x", padx=4, pady=2)
+            self._widgets_principal["ordem_monitorados"] = list(ordem)
 
         for uf in ordem:
-            info = self._info(uf)
-            eh_principal = uf == principal
-            linha = tk.Frame(caixa, bg=p["cartao"])
-            linha.pack(fill="x", padx=8, pady=2)
+            dados_linha = linhas[uf]
+            info_uf = self._info(uf)
+            eh_principal = uf == uf_principal
+            cor_estrela = p["destaque"] if eh_principal else p["secundario"]
+            texto_estrela = "★" if eh_principal else "☆"
+            if dados_linha["btn_estrela"].cget("text") != texto_estrela or dados_linha["btn_estrela"].cget("fg") != cor_estrela:
+                dados_linha["btn_estrela"].configure(text=texto_estrela, fg=cor_estrela)
+            dados_linha["lbl_rotulo"].configure(text=info_uf["rotulo"])
+            dados_linha["lbl_ponto"].configure(fg=CORES_STATUS[info_uf["status"]])
+            dados_linha["lbl_hora"].configure(text=info_uf["hora"])
+            texto_contagem = f"{info_uf['ok_count']}/{info_uf['total']}" if info_uf.get("total") else ""
+            dados_linha["lbl_contagem"].configure(text=texto_contagem)
 
-            self._botao_icone(
-                linha, "★" if eh_principal else "☆",
-                lambda u=uf: self._definir_principal(u),
-                cor=p["destaque"] if eh_principal else None,
-            ).pack(side="left")
-            self._texto(linha, uf, (FONTE, 10, "bold")).pack(side="left", padx=(4, 0))
-            self._texto(linha, info["rotulo"], (FONTE, 9), p["secundario"]).pack(
-                side="left", padx=8)
+        if not self._widgets_principal.get("altura_lista_fixada"):
+            frame_lista.update_idletasks()
+            primeira_linha = linhas[ordem[0]]["frame"]
+            altura_linha = max(
+                primeira_linha.winfo_reqheight() + 4,
+                ALTURA_LINHA_MONITORADO_PADRAO,
+            )
+            altura_container = altura_linha * LIMITE_VISIVEL_MONITORADOS + 4
+            self._widgets_principal["corpo_monitorados"].configure(height=altura_container)
+            self._widgets_principal["altura_lista_fixada"] = True
 
-            tk.Label(linha, text="●", font=(FONTE_SIMBOLO, 10), bg=p["cartao"],
-                     fg=CORES_STATUS[info["status"]]).pack(side="right")
-            self._texto(linha, info["hora"], (FONTE, 9), p["secundario"]).pack(
-                side="right", padx=(0, 6))
-            if info.get("total"):
-                self._texto(linha, f"{info['ok_count']}/{info['total']}",
-                            (FONTE, 9, "bold")).pack(side="right", padx=(0, 6))
+        if ordem != ordem_anterior:
+            frame_lista.update_idletasks()
+            canvas.configure(scrollregion=canvas.bbox("all"))
 
-            self._vincular_dica(linha, uf)
+        precisa_scroll = len(ordem) > LIMITE_VISIVEL_MONITORADOS
+        if precisa_scroll:
+            if not scrollbar.winfo_ismapped():
+                scrollbar.pack(side="right", fill="y", padx=(0, 4), pady=2, before=canvas)
+        else:
+            if scrollbar.winfo_ismapped():
+                scrollbar.pack_forget()
+            canvas.yview_moveto(0)
 
-        tk.Frame(caixa, bg=p["cartao"], height=4).pack()
+    def _atualizar_tela_principal(self):
+        p = self.p
+        uf_principal = self.cfg["estado_principal"]
+        info_principal = self._info(uf_principal)
 
-    def _rodape(self):
+        self._widgets_principal["lbl_principal_uf"].configure(
+            text=f"{uf_principal}  ·  {sefaz.ESTADOS[uf_principal]}"
+        )
+        self._widgets_principal["lbl_principal_ponto"].configure(
+            fg=CORES_STATUS[info_principal["status"]]
+        )
+        self._widgets_principal["lbl_principal_rotulo"].configure(
+            text=info_principal["rotulo"]
+        )
+        self._widgets_principal["lbl_principal_resumo"].configure(
+            text=info_principal["resumo"]
+        )
+
+        acompanhados_set = set(self.cfg["acompanhados"])
+        todos_marcados = set(TODAS_UFS).issubset(acompanhados_set)
+        btn_todos = self._widgets_principal["btn_todos"]
+        bg_todos = p["destaque"] if todos_marcados else p["chip"]
+        fg_todos = p["texto_destaque"] if todos_marcados else p["secundario"]
+        texto_todos = "✓ Todos" if todos_marcados else "Todos"
+        if btn_todos.cget("text") != texto_todos or btn_todos.cget("bg") != bg_todos:
+            btn_todos.configure(
+                text=texto_todos, bg=bg_todos, fg=fg_todos,
+                activebackground=bg_todos, activeforeground=fg_todos,
+            )
+
+        for nome_regiao, ufs_regiao in REGIOES:
+            regiao_marcada = set(ufs_regiao).issubset(acompanhados_set)
+            btn_regiao = self._widgets_principal["btns_regiao"][nome_regiao]
+            bg_reg = p["destaque"] if regiao_marcada else p["chip"]
+            fg_reg = p["texto_destaque"] if regiao_marcada else p["secundario"]
+            texto_reg = "✓ Todos" if regiao_marcada else "Todos"
+            if btn_regiao.cget("text") != texto_reg or btn_regiao.cget("bg") != bg_reg:
+                btn_regiao.configure(
+                    text=texto_reg, bg=bg_reg, fg=fg_reg,
+                    activebackground=bg_reg, activeforeground=fg_reg,
+                )
+
+        for uf, chip in self._widgets_principal["chips_uf"].items():
+            selecionado = uf in acompanhados_set
+            bg_chip = p["destaque"] if selecionado else p["chip"]
+            fg_chip = p["texto_destaque"] if selecionado else p["secundario"]
+            texto_chip = f"✓ {uf}" if selecionado else uf
+            if chip.cget("text") != texto_chip or chip.cget("bg") != bg_chip or chip.cget("fg") != fg_chip:
+                chip.configure(
+                    text=texto_chip, bg=bg_chip, fg=fg_chip,
+                    activebackground=bg_chip, activeforeground=fg_chip,
+                )
+
+        self._atualizar_lista_monitorados()
+
         if self.resultado is None:
-            texto = "Consultando o portal…"
+            texto_rodape = "Consultando o portal…"
         else:
             hora = self.resultado["consultado_em"].strftime("%H:%M")
             if self.resultado["ok"]:
-                texto = f"Atualizado às {hora}  ·  SEFAZ {self.resultado['hora_sefaz']}"
+                texto_rodape = f"Atualizado às {hora}  ·  SEFAZ {self.resultado['hora_sefaz']}"
             else:
-                texto = f"Falha na consulta às {hora}"
-        self._texto(self.quadro, texto, (FONTE, 8), self.p["secundario"]).pack(
-            anchor="w", padx=16, pady=(10, 12))
+                texto_rodape = f"Falha na consulta às {hora}"
+        self._widgets_principal["lbl_rodape"].configure(text=texto_rodape)
+
+    def _rodape(self):
+        lbl_rodape = self._texto(self.quadro, "", (FONTE, 8), self.p["secundario"])
+        lbl_rodape.pack(anchor="w", padx=16, pady=(10, 12))
+        self._widgets_principal["lbl_rodape"] = lbl_rodape
 
     # ----- ações do usuário -----
 
     def _alternar_monitoramento(self, uf):
         acompanhados = list(self.cfg["acompanhados"])
         principal = self.cfg["estado_principal"]
+        if uf == principal:
+            return  # o estado principal sempre permanece monitorado
         if uf in acompanhados:
             if len(acompanhados) == 1:
                 return  # sempre precisa haver ao menos um estado
             acompanhados.remove(uf)
-            if uf == principal:
-                principal = acompanhados[0]
         else:
             acompanhados.append(uf)
-        self._salvar_alteracoes({"acompanhados": acompanhados, "estado_principal": principal})
+        ordenados = [principal] + sorted(u for u in acompanhados if u != principal)
+        self._salvar_alteracoes({"acompanhados": ordenados, "estado_principal": principal})
+
+    def _alternar_todos(self):
+        principal = self.cfg["estado_principal"]
+        acompanhados = set(self.cfg["acompanhados"])
+        if set(TODAS_UFS).issubset(acompanhados):
+            ordenados = [principal]
+        else:
+            ordenados = [principal] + sorted(u for u in TODAS_UFS if u != principal)
+        self._salvar_alteracoes({"acompanhados": ordenados, "estado_principal": principal})
+
+    def _alternar_regiao(self, nome_regiao):
+        ufs_regiao = UFS_POR_REGIAO.get(nome_regiao, [])
+        if not ufs_regiao:
+            return
+        principal = self.cfg["estado_principal"]
+        acompanhados = set(self.cfg["acompanhados"])
+        if set(ufs_regiao).issubset(acompanhados):
+            acompanhados.difference_update(ufs_regiao)
+            acompanhados.add(principal)
+        else:
+            acompanhados.update(ufs_regiao)
+        ordenados = [principal] + sorted(u for u in acompanhados if u != principal)
+        self._salvar_alteracoes({"acompanhados": ordenados, "estado_principal": principal})
 
     def _definir_principal(self, uf):
-        self._salvar_alteracoes({"estado_principal": uf})
+        acompanhados = list(self.cfg["acompanhados"])
+        if uf not in acompanhados:
+            acompanhados.append(uf)
+        ordenados = [uf] + sorted(u for u in acompanhados if u != uf)
+        self._salvar_alteracoes({"acompanhados": ordenados, "estado_principal": uf})
 
     def _salvar_alteracoes(self, alteracoes):
         self.cfg = self.acoes["salvar"]({**self.cfg, **alteracoes})
@@ -537,6 +832,58 @@ class Painel:
     def _voltar(self):
         self.tela = "principal"
         self._renderizar()
+
+    # ----- instalação, atualização e desinstalação -----
+
+    def _abrir_powershell(self, url):
+        comando = (f"[Net.ServicePointManager]::SecurityProtocol = "
+                   f"[Net.SecurityProtocolType]::Tls12; irm {url} | iex")
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", comando],
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+
+    def _desinstalar(self):
+        if not messagebox.askyesno(
+            "Desinstalar Monitor SEFAZ",
+            "Isso remove o monitor, a abertura com o Windows e a pasta do programa.\n\nContinuar?",
+            parent=self.janela,
+        ):
+            return
+        self._abrir_powershell(URL_DESINSTALAR)
+        self.acoes["sair"]()
+
+    def _atualizar_agora(self):
+        self._abrir_powershell(URL_INSTALADOR)
+        self.acoes["sair"]()
+
+    def _buscar_atualizacoes(self):
+        if self._busca == "buscando":
+            return
+        self._busca = "buscando"
+        self._renderizar()
+        threading.Thread(target=self._consultar_github, daemon=True).start()
+        self.janela.after(200, self._verificar_busca)
+
+    def _consultar_github(self):
+        # Roda em thread separada: não mexe em widgets, só guarda o resultado.
+        try:
+            with urllib.request.urlopen(f"{URL_VERSAO}?t={int(time.time())}", timeout=10) as r:
+                remota = json.loads(r.read().decode("utf-8"))["versao"]
+            self._resultado_busca = ("ok", remota)
+        except Exception:
+            self._resultado_busca = ("erro", None)
+
+    def _verificar_busca(self):
+        # Roda na thread principal, verificando o resultado a cada 200 ms.
+        if self._resultado_busca is None:
+            self.janela.after(200, self._verificar_busca)
+            return
+        status, remota = self._resultado_busca
+        self._resultado_busca = None
+        self._busca = {"status": status, "remota": remota, "local": versao_local()}
+        if self.visivel and self.tela == "config":
+            self._renderizar()
 
     # ----- tela de configurações -----
 
@@ -587,6 +934,50 @@ class Painel:
                 activebackground=bg, activeforeground=fg,
                 relief="flat", bd=0, highlightthickness=0, pady=6, cursor="hand2",
             ).pack(side="left", expand=True, fill="x", padx=2)
+
+        self._secao("ATUALIZAÇÕES")
+        caixa_upd = self._caixa()
+        bloco = tk.Frame(caixa_upd, bg=p["cartao"])
+        bloco.pack(fill="x", padx=12, pady=12)
+
+        busca = self._busca
+        if busca == "buscando":
+            texto = "Verificando no GitHub…"
+            botao_texto, botao_cmd, botao_ativo = "Buscar atualizações", None, False
+        elif isinstance(busca, dict) and busca["status"] == "erro":
+            texto = "Não foi possível verificar. Confira a conexão."
+            botao_texto, botao_cmd, botao_ativo = "Buscar atualizações", self._buscar_atualizacoes, True
+        elif isinstance(busca, dict) and tem_versao_nova(busca["remota"], busca["local"]):
+            texto = f"Nova versão disponível: {busca['remota']} (você tem {busca['local']})."
+            botao_texto, botao_cmd, botao_ativo = "Atualizar agora", self._atualizar_agora, True
+        elif isinstance(busca, dict):
+            texto = f"Você está na versão mais recente ({busca['local']})."
+            botao_texto, botao_cmd, botao_ativo = "Buscar atualizações", self._buscar_atualizacoes, True
+        else:
+            texto = f"Versão instalada: {versao_local()}"
+            botao_texto, botao_cmd, botao_ativo = "Buscar atualizações", self._buscar_atualizacoes, True
+
+        self._texto(bloco, texto, (FONTE, 9), p["texto"], wraplength=LARGURA - 60,
+                    justify="left").pack(anchor="w")
+        tk.Button(
+            bloco, text=botao_texto, command=botao_cmd or (lambda: None),
+            font=(FONTE, 9, "bold"),
+            bg=p["destaque"] if botao_ativo else p["chip"],
+            fg=p["texto_destaque"] if botao_ativo else p["secundario"],
+            activebackground=p["destaque"], activeforeground=p["texto_destaque"],
+            relief="flat", bd=0, highlightthickness=0, pady=6, cursor="hand2",
+            state="normal" if botao_cmd else "disabled",
+        ).pack(fill="x", pady=(8, 0))
+
+        self._secao("DESINSTALAR")
+        caixa3 = self._caixa()
+        tk.Button(
+            caixa3, text="Desinstalar o monitor",
+            command=self._desinstalar,
+            font=(FONTE, 9, "bold"), bg="#C42B1C", fg="#FFFFFF",
+            activebackground="#A52314", activeforeground="#FFFFFF",
+            relief="flat", bd=0, highlightthickness=0, pady=8, cursor="hand2",
+        ).pack(fill="x", padx=12, pady=12)
 
         self._texto(self.quadro,
                     "As alterações são salvas na hora.",
